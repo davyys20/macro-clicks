@@ -4,6 +4,7 @@
 #include <Geode/modify/CCDirector.hpp>
 #include <Geode/utils/file.hpp>
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -25,12 +26,17 @@ struct MacroAction {
     int button = 1;
 };
 
+struct CheckpointSnapshot {
+    int tick = 0;
+    size_t actionCount = 0;
+};
+
 struct MacroConfig {
     bool holdMode = true;        // true = HOLD Shift, false = TOGGLE Shift
     bool clickSounds = true;     // Sonido personalizado sincronizado
     float clickVolume = 0.65f;   // 0.0f a 1.5f
     float pitchBase = 1.00f;     // 0.70f a 1.40f
-    float pitchVar = 0.05f;      // 0.00f a 0.20f (variacion aleatoria +/-)
+    float pitchVar = 0.05f;      // 0.00f a 0.20f
     bool panelOpen = false;
 };
 
@@ -46,6 +52,7 @@ struct MacroState {
     size_t replayIndex = 0;
     int loadedLevelID = -1;
     std::vector<MacroAction> actions;
+    std::vector<CheckpointSnapshot> checkpoints;
     std::vector<std::string> downSounds;
     std::vector<std::string> upSounds;
     std::mt19937 rng{std::random_device{}()};
@@ -65,6 +72,13 @@ std::filesystem::path getMacroPath(int levelID) {
 std::filesystem::path getClicksDir() {
     auto base = toStdPath(Mod::get()->getSaveDir());
     return base / "clicks";
+}
+
+std::string toLowerStr(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
 }
 
 void saveConfig() {
@@ -94,11 +108,25 @@ void scanCustomClickSounds() {
 
     for (auto const& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (!entry.is_regular_file()) continue;
-        auto name = entry.path().filename().string();
-        auto ext = entry.path().extension().string();
-        if (ext != ".ogg" && ext != ".wav") continue;
-        if (name.rfind("down", 0) == 0) g_macro.downSounds.push_back(entry.path().string());
-        else if (name.rfind("up", 0) == 0) g_macro.upSounds.push_back(entry.path().string());
+        auto ext = toLowerStr(entry.path().extension().string());
+        if (ext != ".ogg" && ext != ".wav" && ext != ".mp3") continue;
+
+        auto name = toLowerStr(entry.path().filename().string());
+        auto fullPath = entry.path().string();
+
+        if (name.find("up") != std::string::npos || name.find("soltar") != std::string::npos || name.find("release") != std::string::npos) {
+            g_macro.upSounds.push_back(fullPath);
+        } else {
+            g_macro.downSounds.push_back(fullPath);
+        }
+    }
+
+    // Si solo agregaste audios normales (sin separar up/down), reutilizalos para que no se quede mudo
+    if (g_macro.downSounds.empty() && !g_macro.upSounds.empty()) {
+        g_macro.downSounds = g_macro.upSounds;
+    }
+    if (g_macro.upSounds.empty() && !g_macro.downSounds.empty()) {
+        g_macro.upSounds = g_macro.downSounds;
     }
 }
 
@@ -138,6 +166,7 @@ void saveMacroToDisk(int levelID) {
 
 void loadMacroFromDisk(int levelID) {
     g_macro.actions.clear();
+    g_macro.checkpoints.clear();
     g_macro.loadedLevelID = levelID;
     if (levelID <= 0) return;
 
@@ -177,8 +206,34 @@ public:
 
     bool init() override {
         if (!CCLayer::init()) return false;
+        this->setTouchEnabled(true);
+        this->scheduleUpdate(); // Permite leer la tecla I y Left Shift incluso en PAUSA
         this->rebuild();
         return true;
+    }
+
+    void update(float) override {
+#ifdef GEODE_IS_WINDOWS
+        bool iDown = (GetAsyncKeyState('I') & 0x8000) != 0;
+        if (iDown && !g_macro.prevIDown) {
+            g_macro.cfg.panelOpen = !g_macro.cfg.panelOpen;
+            this->setVisible(g_macro.cfg.panelOpen);
+            if (g_macro.cfg.panelOpen) {
+                scanCustomClickSounds();
+                this->rebuild();
+            }
+        }
+        g_macro.prevIDown = iDown;
+
+        bool shiftDown = (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0;
+        g_macro.shiftHeld = shiftDown;
+        if (g_macro.cfg.holdMode) {
+            if (!g_macro.recording) g_macro.replaying = shiftDown;
+        } else if (shiftDown && !g_macro.prevShiftDown && !g_macro.recording) {
+            g_macro.replaying = !g_macro.replaying;
+        }
+        g_macro.prevShiftDown = shiftDown;
+#endif
     }
 
     CCMenuItemSpriteExtra* makeBtn(
@@ -209,7 +264,7 @@ public:
         this->removeAllChildren();
         auto win = CCDirector::get()->getWinSize();
         float w = 300.f;
-        float h = 258.f;
+        float h = 264.f;
 
         m_card = CCNode::create();
         m_card->setContentSize({w, h});
@@ -218,7 +273,7 @@ public:
         this->addChild(m_card, 1);
 
         ccColor3B accent = {157, 78, 221};
-        auto* bg = CCLayerColor::create({12, 10, 20, 242}, w, h);
+        auto* bg = CCLayerColor::create({12, 10, 20, 244}, w, h);
         m_card->addChild(bg);
 
         auto* frame = CCDrawNode::create();
@@ -237,7 +292,7 @@ public:
         m_card->addChild(menu, 4);
 
         auto* recBtn = makeBtn(
-            g_macro.recording ? "GRABANDO: ON" : "GRABAR (REC)",
+            g_macro.recording ? "GRABANDO (PRACTICA): ON" : "GRABAR (PRACTICA)",
             {264.f, 20.f},
             g_macro.recording ? ccColor3B{72, 20, 30} : ccColor3B{26, 20, 42},
             g_macro.recording ? ccColor3B{235, 64, 82} : accent,
@@ -329,19 +384,19 @@ public:
         menu->addChild(openBtn);
 
         std::string info = fmt::format(
-            "Eventos: {} | Down: {} | Up: {}",
+            "Eventos: {} | Checkpoints: {} | Audios: {}",
             g_macro.actions.size(),
-            g_macro.downSounds.size(),
-            g_macro.upSounds.size()
+            g_macro.checkpoints.size(),
+            g_macro.downSounds.size()
         );
         auto* infoLbl = CCLabelBMFont::create(info.c_str(), "chatFont.fnt");
-        infoLbl->setScale(0.42f);
-        infoLbl->setPosition({w / 2.f, h - 216.f});
+        infoLbl->setScale(0.40f);
+        infoLbl->setPosition({w / 2.f, h - 218.f});
         m_card->addChild(infoLbl, 3);
 
-        auto* pathLbl = CCLabelBMFont::create("Pon tus down_*.ogg y up_*.ogg en clicks/", "chatFont.fnt");
+        auto* pathLbl = CCLabelBMFont::create("Acepta .ogg, .wav y .mp3 en clicks/", "chatFont.fnt");
         pathLbl->setScale(0.36f);
-        pathLbl->setPosition({w / 2.f, h - 236.f});
+        pathLbl->setPosition({w / 2.f, h - 238.f});
         pathLbl->setColor({195, 190, 215});
         m_card->addChild(pathLbl, 3);
     }
@@ -351,6 +406,7 @@ public:
         if (g_macro.recording) {
             g_macro.replaying = false;
             g_macro.actions.clear();
+            g_macro.checkpoints.clear();
             g_macro.currentTick = 0;
         } else if (g_macro.loadedLevelID > 0) {
             saveMacroToDisk(g_macro.loadedLevelID);
@@ -422,40 +478,6 @@ public:
     }
 };
 
-MacroPanel* getPanel() {
-    auto* scene = CCDirector::get()->getRunningScene();
-    if (!scene) return nullptr;
-    if (auto* p = typeinfo_cast<MacroPanel*>(scene->getChildByID("macro-panel"_spr))) return p;
-    auto* panel = MacroPanel::create();
-    panel->setID("macro-panel"_spr);
-    panel->setVisible(g_macro.cfg.panelOpen);
-    scene->addChild(panel, 9000);
-    return panel;
-}
-
-void pollHotkeys() {
-#ifdef GEODE_IS_WINDOWS
-    bool iDown = (GetAsyncKeyState('I') & 0x8000) != 0;
-    if (iDown && !g_macro.prevIDown) {
-        g_macro.cfg.panelOpen = !g_macro.cfg.panelOpen;
-        if (auto* p = getPanel()) {
-            p->setVisible(g_macro.cfg.panelOpen);
-            if (g_macro.cfg.panelOpen) p->rebuild();
-        }
-    }
-    g_macro.prevIDown = iDown;
-
-    bool shiftDown = (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0;
-    g_macro.shiftHeld = shiftDown;
-    if (g_macro.cfg.holdMode) {
-        if (!g_macro.recording) g_macro.replaying = shiftDown;
-    } else if (shiftDown && !g_macro.prevShiftDown && !g_macro.recording) {
-        g_macro.replaying = !g_macro.replaying;
-    }
-    g_macro.prevShiftDown = shiftDown;
-#endif
-}
-
 } // namespace
 
 class $modify(MacroGameHook, GJBaseGameLayer) {
@@ -467,7 +489,6 @@ class $modify(MacroGameHook, GJBaseGameLayer) {
     }
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
-        pollHotkeys();
         if (g_macro.replaying && !g_macro.recording && !g_macro.actions.empty()) {
             while (g_macro.replayIndex < g_macro.actions.size() &&
                    g_macro.actions[g_macro.replayIndex].tick <= g_macro.currentTick) {
@@ -493,9 +514,37 @@ class $modify(MacroPlayHook, PlayLayer) {
         return true;
     }
 
+    void storeCheckpoint(CheckpointObject* cp) {
+        PlayLayer::storeCheckpoint(cp);
+        if (g_macro.recording && m_isPracticeMode) {
+            g_macro.checkpoints.push_back({g_macro.currentTick, g_macro.actions.size()});
+        }
+    }
+
+    void removeCheckpoint(bool first) {
+        PlayLayer::removeCheckpoint(first);
+        if (g_macro.recording && !g_macro.checkpoints.empty()) {
+            if (first) g_macro.checkpoints.erase(g_macro.checkpoints.begin());
+            else g_macro.checkpoints.pop_back();
+        }
+    }
+
     void resetLevel() {
-        g_macro.currentTick = 0;
-        g_macro.replayIndex = 0;
+        if (g_macro.recording && m_isPracticeMode && !g_macro.checkpoints.empty()) {
+            // Descarta todos los clics del intento fallido desde el ultimo checkpoint
+            auto const& lastCp = g_macro.checkpoints.back();
+            g_macro.currentTick = lastCp.tick;
+            if (lastCp.actionCount <= g_macro.actions.size()) {
+                g_macro.actions.resize(lastCp.actionCount);
+            }
+        } else {
+            g_macro.currentTick = 0;
+            g_macro.replayIndex = 0;
+            if (g_macro.recording) {
+                g_macro.actions.clear();
+                g_macro.checkpoints.clear();
+            }
+        }
         PlayLayer::resetLevel();
     }
 };
