@@ -3,12 +3,14 @@
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/CCDirector.hpp>
 #include <Geode/utils/file.hpp>
+#include <fmod.hpp>
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <random>
 #include <string>
 #include <vector>
@@ -44,7 +46,7 @@ struct MacroClipMeta {
 struct MacroConfig {
     bool holdMode = true;        // true = HOLD Shift, false = AUTO (1 toque Shift)
     bool clickSounds = true;     // Sonido sincronizado
-    float clickVolume = 1.40f;   // 0.0f a 2.5f (ganancia sobre barra SFX)
+    float clickVolume = 1.60f;   // 0.0f a 2.5f (ganancia sobre SFX)
     float pitchBase = 1.00f;     // 0.70f a 1.40f
     float pitchVar = 0.05f;      // 0.00f a 0.20f
     bool panelOpen = false;
@@ -56,6 +58,7 @@ struct MacroState {
     bool recActive = false;
     bool recPaused = false;
     bool replaying = false;
+    bool prevReplaying = false;
     bool prevShiftDown = false;
     bool prevIDown = false;
     bool isInjecting = false;
@@ -77,8 +80,10 @@ struct MacroState {
     std::vector<CheckpointSnapshot> checkpoints;
     std::vector<MacroClipMeta> clips;
 
-    std::vector<std::string> downSounds;
-    std::vector<std::string> upSounds;
+    std::vector<std::string> downPaths;
+    std::vector<std::string> upPaths;
+    std::map<std::string, FMOD::Sound*> soundCache;
+    FMOD::ChannelGroup* sfxGroup = nullptr;
     std::mt19937 rng{std::random_device{}()};
 };
 
@@ -131,7 +136,7 @@ void loadConfig() {
     auto* mod = Mod::get();
     g_macro.cfg.holdMode = mod->getSavedValue<bool>("hold-mode", true);
     g_macro.cfg.clickSounds = mod->getSavedValue<bool>("click-sounds", true);
-    g_macro.cfg.clickVolume = std::clamp(static_cast<float>(mod->getSavedValue<double>("click-volume", 1.40)), 0.0f, 2.5f);
+    g_macro.cfg.clickVolume = std::clamp(static_cast<float>(mod->getSavedValue<double>("click-volume", 1.60)), 0.0f, 2.5f);
     g_macro.cfg.pitchBase = std::clamp(static_cast<float>(mod->getSavedValue<double>("pitch-base", 1.00)), 0.70f, 1.40f);
     g_macro.cfg.pitchVar = std::clamp(static_cast<float>(mod->getSavedValue<double>("pitch-var", 0.05)), 0.00f, 0.20f);
     g_macro.cfg.filterCurrentLevel = mod->getSavedValue<bool>("filter-level", true);
@@ -145,40 +150,73 @@ float getGameSfxVolume() {
     return 1.0f;
 }
 
+void clearSoundCache() {
+    for (auto& [_, snd] : g_macro.soundCache) {
+        if (snd) snd->release();
+    }
+    g_macro.soundCache.clear();
+}
+
 void scanCustomClickSounds() {
-    g_macro.downSounds.clear();
-    g_macro.upSounds.clear();
+    clearSoundCache();
+    g_macro.downPaths.clear();
+    g_macro.upPaths.clear();
+
     auto dir = getClicksDir();
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
+
+    auto* engine = FMODAudioEngine::sharedEngine();
+    FMOD::System* sys = engine ? engine->m_system : nullptr;
+    if (sys && !g_macro.sfxGroup) {
+        sys->getMasterChannelGroup(&g_macro.sfxGroup);
+    }
+
+    int loadedOk = 0;
+    int lastErr = 0;
 
     for (auto const& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (!entry.is_regular_file()) continue;
         auto ext = toLowerStr(entry.path().extension().string());
         if (ext != ".ogg" && ext != ".wav" && ext != ".mp3") continue;
 
-        auto name = toLowerStr(entry.path().filename().string());
         auto fullPath = entry.path().string();
+        FMOD::Sound* snd = nullptr;
+        if (sys) {
+            FMOD_RESULT res = sys->createSound(fullPath.c_str(), FMOD_DEFAULT, nullptr, &snd);
+            if (res == FMOD_OK && snd) {
+                g_macro.soundCache[fullPath] = snd;
+                loadedOk++;
+            } else {
+                lastErr = static_cast<int>(res);
+                continue;
+            }
+        }
 
+        auto name = toLowerStr(entry.path().filename().string());
         if (name.find("up") != std::string::npos || name.find("soltar") != std::string::npos || name.find("release") != std::string::npos) {
-            g_macro.upSounds.push_back(fullPath);
+            g_macro.upPaths.push_back(fullPath);
         } else {
-            g_macro.downSounds.push_back(fullPath);
+            g_macro.downPaths.push_back(fullPath);
         }
     }
 
-    if (g_macro.downSounds.empty() && !g_macro.upSounds.empty()) {
-        g_macro.downSounds = g_macro.upSounds;
-    }
-    if (g_macro.upSounds.empty() && !g_macro.downSounds.empty()) {
-        g_macro.upSounds = g_macro.downSounds;
+    if (g_macro.downPaths.empty() && !g_macro.upPaths.empty()) g_macro.downPaths = g_macro.upPaths;
+    if (g_macro.upPaths.empty() && !g_macro.downPaths.empty()) g_macro.upPaths = g_macro.downPaths;
+
+    if (loadedOk == 0 && lastErr != 0) {
+        g_macro.statusMsg = fmt::format("FMOD err {}", lastErr);
     }
 }
 
 void playRandomClick(bool down) {
     if (!g_macro.cfg.clickSounds) return;
-    auto& pool = down ? g_macro.downSounds : g_macro.upSounds;
+    auto& pool = down ? g_macro.downPaths : g_macro.upPaths;
     if (pool.empty()) return;
+
+    auto* engine = FMODAudioEngine::sharedEngine();
+    FMOD::System* sys = engine ? engine->m_system : nullptr;
+    if (!sys) return;
 
     std::uniform_int_distribution<size_t> dist(0, pool.size() - 1);
     float minP = std::max(0.50f, g_macro.cfg.pitchBase - g_macro.cfg.pitchVar);
@@ -186,11 +224,18 @@ void playRandomClick(bool down) {
     std::uniform_real_distribution<float> pitchDist(minP, maxP);
 
     std::string chosen = pool[dist(g_macro.rng)];
-    float pitch = pitchDist(g_macro.rng);
-    float effectiveVol = std::clamp(getGameSfxVolume() * g_macro.cfg.clickVolume, 0.0f, 3.0f);
+    auto it = g_macro.soundCache.find(chosen);
+    if (it == g_macro.soundCache.end() || !it->second) return;
 
-    if (auto* engine = FMODAudioEngine::sharedEngine()) {
-        engine->playEffect(chosen.c_str(), pitch, 0.0f, effectiveVol);
+    FMOD::Channel* ch = nullptr;
+    FMOD_RESULT res = sys->playSound(it->second, g_macro.sfxGroup, true, &ch);
+    if (res == FMOD_OK && ch) {
+        float effVol = std::clamp(getGameSfxVolume() * g_macro.cfg.clickVolume, 0.0f, 3.0f);
+        ch->setVolume(effVol);
+        ch->setPitch(pitchDist(g_macro.rng));
+        ch->setPaused(false);
+    } else {
+        g_macro.statusMsg = fmt::format("playSound err {}", static_cast<int>(res));
     }
 }
 
@@ -207,9 +252,7 @@ void saveClipsIndex() {
         arr.push(obj);
     }
     std::ofstream out(getIndexPath(), std::ios::binary | std::ios::trunc);
-    if (out.is_open()) {
-        out << arr.dump();
-    }
+    if (out.is_open()) out << arr.dump();
 }
 
 void loadClipsIndex() {
@@ -233,9 +276,7 @@ void loadClipsIndex() {
         meta.maxPercent = static_cast<float>(item["maxPercent"].asDouble().unwrapOr(0.0));
         auto rawClicks = item["clickCount"].asInt().unwrapOr(0);
         meta.clickCount = static_cast<size_t>(rawClicks > 0 ? rawClicks : 0);
-        if (!meta.id.empty()) {
-            g_macro.clips.push_back(meta);
-        }
+        if (!meta.id.empty()) g_macro.clips.push_back(meta);
     }
 }
 
@@ -255,9 +296,7 @@ void saveClipActions(std::string const& id, std::vector<MacroAction> const& acts
         arr.push(obj);
     }
     std::ofstream out(getClipFilePath(id), std::ios::binary | std::ios::trunc);
-    if (out.is_open()) {
-        out << arr.dump();
-    }
+    if (out.is_open()) out << arr.dump();
 }
 
 bool loadClipById(std::string const& id) {
@@ -311,16 +350,12 @@ std::vector<MacroClipMeta> getFilteredClips() {
 float getCurrentLevelPercent() {
     auto* pl = PlayLayer::get();
     if (!pl || !pl->m_player1 || pl->m_levelLength <= 0.f) return 0.0f;
-    float pct = (pl->m_player1->getPositionX() / pl->m_levelLength) * 100.0f;
-    return std::clamp(pct, 0.0f, 100.0f);
+    return std::clamp((pl->m_player1->getPositionX() / pl->m_levelLength) * 100.0f, 0.0f, 100.0f);
 }
 
 void commitRecordingClip() {
     if (g_macro.actions.empty()) return;
-
-    if (g_macro.activeClipId.empty()) {
-        g_macro.activeClipId = makeClipId();
-    }
+    if (g_macro.activeClipId.empty()) g_macro.activeClipId = makeClipId();
 
     saveClipActions(g_macro.activeClipId, g_macro.actions);
 
@@ -334,15 +369,9 @@ void commitRecordingClip() {
 
     bool updated = false;
     for (auto& c : g_macro.clips) {
-        if (c.id == meta.id) {
-            c = meta;
-            updated = true;
-            break;
-        }
+        if (c.id == meta.id) { c = meta; updated = true; break; }
     }
-    if (!updated) {
-        g_macro.clips.insert(g_macro.clips.begin(), meta);
-    }
+    if (!updated) g_macro.clips.insert(g_macro.clips.begin(), meta);
     saveClipsIndex();
     g_macro.statusMsg = fmt::format("Guardado: {} ({:.0f}%-{:.0f}%)", meta.levelName, meta.startPercent, meta.maxPercent);
 }
@@ -355,10 +384,7 @@ protected:
 public:
     static MacroPanel* create() {
         auto* ret = new MacroPanel();
-        if (ret && ret->init()) {
-            ret->autorelease();
-            return ret;
-        }
+        if (ret && ret->init()) { ret->autorelease(); return ret; }
         CC_SAFE_DELETE(ret);
         return nullptr;
     }
@@ -381,31 +407,20 @@ public:
         return local.x >= 0.f && local.y >= 0.f && local.x <= sz.width && local.y <= sz.height;
     }
 
-    CCMenuItemSpriteExtra* makePill(
-        std::string const& txt,
-        CCSize sz,
-        ccColor3B fill,
-        ccColor3B stroke,
-        SEL_MenuHandler cb,
-        int tag = -1
-    ) {
+    CCMenuItemSpriteExtra* makePill(std::string const& txt, CCSize sz, ccColor3B fill, ccColor3B stroke, SEL_MenuHandler cb, int tag = -1) {
         auto* node = CCNode::create();
         node->setContentSize(sz);
-
         auto* bg = CCLayerColor::create({fill.r, fill.g, fill.b, 240}, sz.width, sz.height);
         node->addChild(bg);
-
         auto* border = CCDrawNode::create();
         CCPoint pts[4] = {{0, 0}, {sz.width, 0}, {sz.width, sz.height}, {0, sz.height}};
         border->drawPolygon(pts, 4, {0, 0, 0, 0}, 1.1f, ccc4FFromccc3B(stroke));
         node->addChild(border, 2);
-
         auto* lbl = CCLabelBMFont::create(txt.c_str(), "bigFont.fnt");
         lbl->setScale(0.21f);
         lbl->setPosition({sz.width / 2.f, sz.height / 2.f});
         lbl->setColor({244, 242, 255});
         node->addChild(lbl, 3);
-
         auto* btn = CCMenuItemSpriteExtra::create(node, this, cb);
         btn->m_scaleMultiplier = 1.03f;
         if (tag >= 0) btn->setTag(tag);
@@ -417,8 +432,7 @@ public:
         m_visibleClipIds.clear();
 
         auto win = CCDirector::get()->getWinSize();
-        float w = 360.f;
-        float h = 278.f;
+        float w = 360.f, h = 278.f;
 
         m_card = CCNode::create();
         m_card->setContentSize({w, h});
@@ -448,19 +462,15 @@ public:
         menu->setPosition({0.f, 0.f});
         m_card->addChild(menu, 4);
 
-        menu->addChild([&]() {
-            auto* b = makePill("X", {26.f, 17.f}, {52, 20, 28}, {235, 87, 108}, menu_selector(MacroPanel::onClose));
-            b->setPosition({w - 22.f, h - 16.f});
-            return b;
-        }());
+        auto* closeBtn = makePill("X", {26.f, 17.f}, {52, 20, 28}, {235, 87, 108}, menu_selector(MacroPanel::onClose));
+        closeBtn->setPosition({w - 22.f, h - 16.f});
+        menu->addChild(closeBtn);
 
         std::string recLabel = !g_macro.recActive ? "PLAY REC" : (g_macro.recPaused ? "RESUME" : "PAUSE");
-        auto* recBtn = makePill(
-            recLabel, {104.f, 20.f},
+        auto* recBtn = makePill(recLabel, {104.f, 20.f},
             g_macro.recActive && !g_macro.recPaused ? ccColor3B{64, 24, 34} : ccColor3B{28, 24, 42},
             g_macro.recActive && !g_macro.recPaused ? ccColor3B{235, 87, 108} : accent,
-            menu_selector(MacroPanel::onPlayPauseRec)
-        );
+            menu_selector(MacroPanel::onPlayPauseRec));
         recBtn->setPosition({64.f, h - 42.f});
         menu->addChild(recBtn);
 
@@ -468,26 +478,19 @@ public:
         saveBtn->setPosition({170.f, h - 42.f});
         menu->addChild(saveBtn);
 
-        auto* shiftBtn = makePill(
-            g_macro.cfg.holdMode ? "SHIFT: HOLD" : "SHIFT: AUTO",
-            {112.f, 20.f}, {22, 22, 34}, g_macro.cfg.holdMode ? stroke : accent,
-            menu_selector(MacroPanel::onToggleShiftMode)
-        );
+        auto* shiftBtn = makePill(g_macro.cfg.holdMode ? "SHIFT: HOLD" : "SHIFT: AUTO",
+            {112.f, 20.f}, {22, 22, 34}, g_macro.cfg.holdMode ? stroke : accent, menu_selector(MacroPanel::onToggleShiftMode));
         shiftBtn->setPosition({w - 68.f, h - 42.f});
         menu->addChild(shiftBtn);
 
-        auto* sfxBtn = makePill(
-            g_macro.cfg.clickSounds ? "SFX: ON" : "SFX: OFF",
-            {72.f, 18.f}, {22, 22, 34}, g_macro.cfg.clickSounds ? ccColor3B{72, 214, 138} : stroke,
-            menu_selector(MacroPanel::onToggleSound)
-        );
+        auto* sfxBtn = makePill(g_macro.cfg.clickSounds ? "SFX: ON" : "SFX: OFF",
+            {72.f, 18.f}, {22, 22, 34}, g_macro.cfg.clickSounds ? ccColor3B{72, 214, 138} : stroke, menu_selector(MacroPanel::onToggleSound));
         sfxBtn->setPosition({48.f, h - 66.f});
         menu->addChild(sfxBtn);
 
         auto* vDown = makePill("V-", {34.f, 18.f}, {22, 22, 34}, stroke, menu_selector(MacroPanel::onVolDown));
         vDown->setPosition({106.f, h - 66.f});
         menu->addChild(vDown);
-
         auto* vUp = makePill("V+", {34.f, 18.f}, {22, 22, 34}, stroke, menu_selector(MacroPanel::onVolUp));
         vUp->setPosition({144.f, h - 66.f});
         menu->addChild(vUp);
@@ -495,7 +498,6 @@ public:
         auto* pDown = makePill("P-", {34.f, 18.f}, {22, 22, 34}, stroke, menu_selector(MacroPanel::onPitchDown));
         pDown->setPosition({182.f, h - 66.f});
         menu->addChild(pDown);
-
         auto* pUp = makePill("P+", {34.f, 18.f}, {22, 22, 34}, stroke, menu_selector(MacroPanel::onPitchUp));
         pUp->setPosition({220.f, h - 66.f});
         menu->addChild(pUp);
@@ -510,10 +512,9 @@ public:
 
         float effVol = getGameSfxVolume() * g_macro.cfg.clickVolume;
         auto* audioLbl = CCLabelBMFont::create(
-            fmt::format("SFX x{:.1f} (eff {:.0f}%) | Pitch {:.2f} | Audios: {}",
-                g_macro.cfg.clickVolume, effVol * 100.f, g_macro.cfg.pitchBase, g_macro.downSounds.size()).c_str(),
-            "chatFont.fnt"
-        );
+            fmt::format("SFX x{:.1f} ({:.0f}%) | Pitch {:.2f} | Audios: {}",
+                g_macro.cfg.clickVolume, effVol * 100.f, g_macro.cfg.pitchBase, g_macro.downPaths.size()).c_str(),
+            "chatFont.fnt");
         audioLbl->setScale(0.36f);
         audioLbl->setAnchorPoint({0.f, 0.5f});
         audioLbl->setPosition({12.f, h - 87.f});
@@ -525,17 +526,14 @@ public:
         int maxPage = std::max(0, (static_cast<int>(filtered.size()) - 1) / perPage);
         g_macro.clipPage = std::clamp(g_macro.clipPage, 0, maxPage);
 
-        auto* filterBtn = makePill(
-            g_macro.cfg.filterCurrentLevel ? "FILTRO: NIVEL" : "FILTRO: TODOS",
-            {116.f, 18.f}, {24, 22, 38}, accent, menu_selector(MacroPanel::onToggleFilter)
-        );
+        auto* filterBtn = makePill(g_macro.cfg.filterCurrentLevel ? "FILTRO: NIVEL" : "FILTRO: TODOS",
+            {116.f, 18.f}, {24, 22, 38}, accent, menu_selector(MacroPanel::onToggleFilter));
         filterBtn->setPosition({70.f, h - 108.f});
         menu->addChild(filterBtn);
 
         auto* countLbl = CCLabelBMFont::create(
             fmt::format("Grabaciones: {} ({})", filtered.size(), g_macro.loadedLevelName).c_str(),
-            "chatFont.fnt"
-        );
+            "chatFont.fnt");
         countLbl->setScale(0.34f);
         countLbl->setAnchorPoint({0.f, 0.5f});
         countLbl->setPosition({134.f, h - 108.f});
@@ -545,7 +543,6 @@ public:
         auto* prevBtn = makePill("<", {24.f, 17.f}, {24, 22, 38}, stroke, menu_selector(MacroPanel::onPrevPage));
         prevBtn->setPosition({w - 44.f, h - 108.f});
         menu->addChild(prevBtn);
-
         auto* nextBtn = makePill(">", {24.f, 17.f}, {24, 22, 38}, stroke, menu_selector(MacroPanel::onNextPage));
         nextBtn->setPosition({w - 18.f, h - 108.f});
         menu->addChild(nextBtn);
@@ -573,14 +570,8 @@ public:
             m_visibleClipIds.push_back(c.id);
             bool isSelected = (c.id == g_macro.activeClipId);
 
-            std::string line = fmt::format(
-                "{}{} | {:.0f}%->{:.0f}% | {} clk",
-                isSelected ? "* " : "",
-                c.levelName.substr(0, 14),
-                c.startPercent,
-                c.maxPercent,
-                c.clickCount
-            );
+            std::string line = fmt::format("{}{} | {:.0f}%->{:.0f}% | {} clk",
+                isSelected ? "* " : "", c.levelName.substr(0, 14), c.startPercent, c.maxPercent, c.clickCount);
             auto* rowLbl = CCLabelBMFont::create(line.c_str(), "chatFont.fnt");
             rowLbl->setScale(0.35f);
             rowLbl->setAnchorPoint({0.f, 0.5f});
@@ -604,107 +595,52 @@ public:
         m_card->addChild(stLbl, 3);
     }
 
-    void onClose(CCObject*) {
-        g_macro.cfg.panelOpen = false;
-        this->setVisible(false);
-    }
-
+    void onClose(CCObject*) { g_macro.cfg.panelOpen = false; this->setVisible(false); }
     void onPlayPauseRec(CCObject*) {
         float pct = getCurrentLevelPercent();
         if (!g_macro.recActive) {
-            g_macro.recActive = true;
-            g_macro.recPaused = false;
-            g_macro.replaying = false;
-            g_macro.activeClipId = makeClipId();
-            g_macro.actions.clear();
-            g_macro.checkpoints.clear();
-            g_macro.currentTick = 0;
-            g_macro.startPercent = pct;
-            g_macro.maxPercent = pct;
+            g_macro.recActive = true; g_macro.recPaused = false; g_macro.replaying = false;
+            g_macro.activeClipId = makeClipId(); g_macro.actions.clear(); g_macro.checkpoints.clear();
+            g_macro.currentTick = 0; g_macro.startPercent = pct; g_macro.maxPercent = pct;
             g_macro.statusMsg = "Grabando clip...";
         } else {
             g_macro.recPaused = !g_macro.recPaused;
-            if (g_macro.recPaused) {
-                commitRecordingClip();
-                g_macro.statusMsg = "Pausa (clip guardado)";
-            } else {
-                g_macro.statusMsg = "Reanudando grabacion...";
-            }
+            if (g_macro.recPaused) { commitRecordingClip(); g_macro.statusMsg = "Pausa (clip guardado)"; }
+            else g_macro.statusMsg = "Reanudando grabacion...";
         }
         rebuild();
     }
-
-    void onSaveClip(CCObject*) {
-        commitRecordingClip();
-        g_macro.recActive = false;
-        g_macro.recPaused = false;
-        rebuild();
-    }
-
-    void onToggleShiftMode(CCObject*) {
-        g_macro.cfg.holdMode = !g_macro.cfg.holdMode;
-        g_macro.replaying = false;
-        saveConfig();
-        rebuild();
-    }
-
-    void onToggleSound(CCObject*) {
-        g_macro.cfg.clickSounds = !g_macro.cfg.clickSounds;
-        scanCustomClickSounds();
-        saveConfig();
-        rebuild();
-    }
-
+    void onSaveClip(CCObject*) { commitRecordingClip(); g_macro.recActive = false; g_macro.recPaused = false; rebuild(); }
+    void onToggleShiftMode(CCObject*) { g_macro.cfg.holdMode = !g_macro.cfg.holdMode; g_macro.replaying = false; saveConfig(); rebuild(); }
+    void onToggleSound(CCObject*) { g_macro.cfg.clickSounds = !g_macro.cfg.clickSounds; scanCustomClickSounds(); saveConfig(); rebuild(); }
     void onVolDown(CCObject*) { g_macro.cfg.clickVolume = std::clamp(g_macro.cfg.clickVolume - 0.20f, 0.0f, 2.5f); saveConfig(); rebuild(); }
     void onVolUp(CCObject*) { g_macro.cfg.clickVolume = std::clamp(g_macro.cfg.clickVolume + 0.20f, 0.0f, 2.5f); saveConfig(); rebuild(); }
     void onPitchDown(CCObject*) { g_macro.cfg.pitchBase = std::clamp(g_macro.cfg.pitchBase - 0.05f, 0.70f, 1.40f); saveConfig(); rebuild(); }
     void onPitchUp(CCObject*) { g_macro.cfg.pitchBase = std::clamp(g_macro.cfg.pitchBase + 0.05f, 0.70f, 1.40f); saveConfig(); rebuild(); }
-
     void onTestAudio(CCObject*) {
         scanCustomClickSounds();
         playRandomClick(true);
-        g_macro.statusMsg = g_macro.downSounds.empty()
+        g_macro.statusMsg = g_macro.downPaths.empty()
             ? "Sin archivos en clicks/"
-            : fmt::format("Test SFX ({} archivos)", g_macro.downSounds.size());
+            : fmt::format("Test FMOD ({} cargados)", g_macro.soundCache.size());
         rebuild();
     }
-
-    void onToggleFilter(CCObject*) {
-        g_macro.cfg.filterCurrentLevel = !g_macro.cfg.filterCurrentLevel;
-        g_macro.clipPage = 0;
-        saveConfig();
-        rebuild();
-    }
-
-    void onPrevPage(CCObject*) {
-        g_macro.clipPage = std::max(0, g_macro.clipPage - 1);
-        rebuild();
-    }
-
-    void onNextPage(CCObject*) {
-        g_macro.clipPage++;
-        rebuild();
-    }
-
+    void onToggleFilter(CCObject*) { g_macro.cfg.filterCurrentLevel = !g_macro.cfg.filterCurrentLevel; g_macro.clipPage = 0; saveConfig(); rebuild(); }
+    void onPrevPage(CCObject*) { g_macro.clipPage = std::max(0, g_macro.clipPage - 1); rebuild(); }
+    void onNextPage(CCObject*) { g_macro.clipPage++; rebuild(); }
     void onUseClip(CCObject* sender) {
         int idx = sender ? sender->getTag() : -1;
         if (idx < 0 || idx >= static_cast<int>(m_visibleClipIds.size())) return;
-        std::string id = m_visibleClipIds[idx];
-        if (loadClipById(id)) {
-            g_macro.statusMsg = fmt::format("Clip activo ({} eventos)", g_macro.actions.size());
-        }
+        if (loadClipById(m_visibleClipIds[idx])) g_macro.statusMsg = fmt::format("Clip activo ({} eventos)", g_macro.actions.size());
         rebuild();
     }
-
     void onDeleteClip(CCObject* sender) {
         int idx = sender ? sender->getTag() : -1;
         if (idx < 0 || idx >= static_cast<int>(m_visibleClipIds.size())) return;
-        std::string id = m_visibleClipIds[idx];
-        deleteClipById(id);
+        deleteClipById(m_visibleClipIds[idx]);
         g_macro.statusMsg = "Grabacion borrada";
         rebuild();
     }
-
     void onOpenFolder(CCObject*) {
         auto dir = getClicksDir();
         std::error_code ec;
@@ -717,9 +653,7 @@ public:
 MacroPanel* ensurePanelOnRunningScene() {
     auto* scene = CCDirector::get()->getRunningScene();
     if (!scene) return nullptr;
-    if (auto* existing = typeinfo_cast<MacroPanel*>(scene->getChildByID("macro-panel"_spr))) {
-        return existing;
-    }
+    if (auto* existing = typeinfo_cast<MacroPanel*>(scene->getChildByID("macro-panel"_spr))) return existing;
     auto* panel = MacroPanel::create();
     panel->setID("macro-panel"_spr);
     panel->setVisible(g_macro.cfg.panelOpen);
@@ -736,21 +670,15 @@ public:
             g_macro.cfg.panelOpen = !g_macro.cfg.panelOpen;
             if (auto* panel = ensurePanelOnRunningScene()) {
                 panel->setVisible(g_macro.cfg.panelOpen);
-                if (g_macro.cfg.panelOpen) {
-                    scanCustomClickSounds();
-                    panel->rebuild();
-                }
+                if (g_macro.cfg.panelOpen) { scanCustomClickSounds(); panel->rebuild(); }
             }
         }
         g_macro.prevIDown = iDown;
 
         bool shiftDown = (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0;
         bool canReplay = !g_macro.recActive || g_macro.recPaused;
-        if (g_macro.cfg.holdMode) {
-            g_macro.replaying = canReplay && shiftDown;
-        } else if (shiftDown && !g_macro.prevShiftDown && canReplay) {
-            g_macro.replaying = !g_macro.replaying;
-        }
+        if (g_macro.cfg.holdMode) g_macro.replaying = canReplay && shiftDown;
+        else if (shiftDown && !g_macro.prevShiftDown && canReplay) g_macro.replaying = !g_macro.replaying;
         g_macro.prevShiftDown = shiftDown;
 #endif
     }
@@ -762,7 +690,7 @@ MacroHotkeyWatcher* g_watcher = nullptr;
 
 class $modify(MacroGameHook, GJBaseGameLayer) {
     void handleButton(bool down, int button, bool isPlayer1) {
-        if (g_macro.recActive && !g_macro.recPaused && !g_macro.isInjecting && isPlayer1 && button == 1) {
+        if (g_macro.recActive && !g_macro.recPaused && !g_macro.isInjecting && isPlayer1 && (button == 1 || button == 2)) {
             g_macro.actions.push_back({g_macro.currentTick, down, button});
         }
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
@@ -774,7 +702,22 @@ class $modify(MacroGameHook, GJBaseGameLayer) {
             if (pct > g_macro.maxPercent) g_macro.maxPercent = pct;
         }
 
-        if (g_macro.replaying && (!g_macro.recActive || g_macro.recPaused) && !g_macro.actions.empty()) {
+        bool canReplay = g_macro.replaying && (!g_macro.recActive || g_macro.recPaused) && !g_macro.actions.empty();
+        if (canReplay && !g_macro.prevReplaying) {
+            // Evita disparar clics viejos de golpe al activar Shift a mitad de partida (clave en Nave/Wave)
+            size_t idx = 0;
+            bool lastState = false;
+            int lastBtn = 1;
+            while (idx < g_macro.actions.size() && g_macro.actions[idx].tick <= g_macro.currentTick) {
+                lastState = g_macro.actions[idx].down;
+                lastBtn = g_macro.actions[idx].button;
+                idx++;
+            }
+            g_macro.replayIndex = idx;
+            g_macro.isInjecting = true;
+            this->handleButton(lastState, lastBtn, true);
+            g_macro.isInjecting = false;
+        } else if (canReplay) {
             while (g_macro.replayIndex < g_macro.actions.size() &&
                    g_macro.actions[g_macro.replayIndex].tick <= g_macro.currentTick) {
                 auto const& act = g_macro.actions[g_macro.replayIndex++];
@@ -784,6 +727,7 @@ class $modify(MacroGameHook, GJBaseGameLayer) {
                 playRandomClick(act.down);
             }
         }
+        g_macro.prevReplaying = canReplay;
 
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
         g_macro.currentTick++;
@@ -804,15 +748,13 @@ class $modify(MacroPlayHook, PlayLayer) {
         g_macro.activeClipId.clear();
         g_macro.actions.clear();
         for (auto const& c : g_macro.clips) {
-            if (c.levelID == g_macro.loadedLevelID) {
-                loadClipById(c.id);
-                break;
-            }
+            if (c.levelID == g_macro.loadedLevelID) { loadClipById(c.id); break; }
         }
 
         g_macro.currentTick = 0;
         g_macro.replayIndex = 0;
         g_macro.replaying = false;
+        g_macro.prevReplaying = false;
         return true;
     }
 
@@ -835,15 +777,12 @@ class $modify(MacroPlayHook, PlayLayer) {
         if (g_macro.recActive && !g_macro.recPaused && m_isPracticeMode && !g_macro.checkpoints.empty()) {
             auto const& lastCp = g_macro.checkpoints.back();
             g_macro.currentTick = lastCp.tick;
-            if (lastCp.actionCount <= g_macro.actions.size()) {
-                g_macro.actions.resize(lastCp.actionCount);
-            }
+            if (lastCp.actionCount <= g_macro.actions.size()) g_macro.actions.resize(lastCp.actionCount);
         } else {
-            if (g_macro.recActive && !g_macro.recPaused) {
-                commitRecordingClip();
-            }
+            if (g_macro.recActive && !g_macro.recPaused) commitRecordingClip();
             g_macro.currentTick = 0;
             g_macro.replayIndex = 0;
+            g_macro.prevReplaying = false;
             if (g_macro.recActive) {
                 g_macro.activeClipId = makeClipId();
                 g_macro.actions.clear();
@@ -874,9 +813,5 @@ $on_mod(Loaded) {
     scanCustomClickSounds();
     g_watcher = new MacroHotkeyWatcher();
     CCDirector::get()->getScheduler()->scheduleSelector(
-        schedule_selector(MacroHotkeyWatcher::onTick),
-        g_watcher,
-        0.0f,
-        false
-    );
+        schedule_selector(MacroHotkeyWatcher::onTick), g_watcher, 0.0f, false);
 }
