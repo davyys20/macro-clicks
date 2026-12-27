@@ -139,7 +139,6 @@ void loadConfig() {
 
 float getGameSfxVolume() {
     if (auto* engine = FMODAudioEngine::sharedEngine()) {
-        // Respeta la barra de Efectos de Sonido (SFX) del juego
         float v = engine->getEffectsVolume();
         if (v > 0.001f) return std::clamp(v, 0.05f, 1.0f);
     }
@@ -232,7 +231,8 @@ void loadClipsIndex() {
         meta.levelName = item["levelName"].asString().unwrapOr("Nivel");
         meta.startPercent = static_cast<float>(item["startPercent"].asDouble().unwrapOr(0.0));
         meta.maxPercent = static_cast<float>(item["maxPercent"].asDouble().unwrapOr(0.0));
-        meta.clickCount = static_cast<size_t>(std::max(0, item["clickCount"].asInt().unwrapOr(0)));
+        auto rawClicks = item["clickCount"].asInt().unwrapOr(0);
+        meta.clickCount = static_cast<size_t>(rawClicks > 0 ? rawClicks : 0);
         if (!meta.id.empty()) {
             g_macro.clips.push_back(meta);
         }
@@ -454,7 +454,6 @@ public:
             return b;
         }());
 
-        // Fila 1: REC PLAY/PAUSE + GUARDAR CLIP + SHIFT
         std::string recLabel = !g_macro.recActive ? "PLAY REC" : (g_macro.recPaused ? "RESUME" : "PAUSE");
         auto* recBtn = makePill(
             recLabel, {104.f, 20.f},
@@ -477,7 +476,6 @@ public:
         shiftBtn->setPosition({w - 68.f, h - 42.f});
         menu->addChild(shiftBtn);
 
-        // Fila 2: SFX / Volumen / Pitch / Test / Carpeta
         auto* sfxBtn = makePill(
             g_macro.cfg.clickSounds ? "SFX: ON" : "SFX: OFF",
             {72.f, 18.f}, {22, 22, 34}, g_macro.cfg.clickSounds ? ccColor3B{72, 214, 138} : stroke,
@@ -510,7 +508,6 @@ public:
         dirBtn->setPosition({w - 36.f, h - 66.f});
         menu->addChild(dirBtn);
 
-        // Info de SFX y Nivel
         float effVol = getGameSfxVolume() * g_macro.cfg.clickVolume;
         auto* audioLbl = CCLabelBMFont::create(
             fmt::format("SFX x{:.1f} (eff {:.0f}%) | Pitch {:.2f} | Audios: {}",
@@ -523,7 +520,6 @@ public:
         audioLbl->setColor({195, 225, 255});
         m_card->addChild(audioLbl, 3);
 
-        // Fila 3: Filtro de clips + paginacion
         auto filtered = getFilteredClips();
         int perPage = 4;
         int maxPage = std::max(0, (static_cast<int>(filtered.size()) - 1) / perPage);
@@ -554,7 +550,6 @@ public:
         nextBtn->setPosition({w - 18.f, h - 108.f});
         menu->addChild(nextBtn);
 
-        // Lista de grabaciones (4 filas)
         int startIdx = g_macro.clipPage * perPage;
         for (int i = 0; i < perPage; ++i) {
             int idx = startIdx + i;
@@ -806,7 +801,6 @@ class $modify(MacroPlayHook, PlayLayer) {
             ? std::string(level->m_levelName)
             : fmt::format("Nivel {}", g_macro.loadedLevelID);
 
-        // Carga automaticamente el clip mas reciente de este nivel si existe
         g_macro.activeClipId.clear();
         g_macro.actions.clear();
         for (auto const& c : g_macro.clips) {
