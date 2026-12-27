@@ -32,6 +32,7 @@ struct MacroAction {
 struct CheckpointSnapshot {
     int tick = 0;
     size_t actionCount = 0;
+    float maxPercent = 0.0f;
 };
 
 struct MacroClipMeta {
@@ -46,9 +47,9 @@ struct MacroClipMeta {
 struct MacroConfig {
     bool holdMode = true;        // true = HOLD Shift, false = AUTO (1 toque Shift)
     bool clickSounds = true;     // Sonido sincronizado
-    float clickVolume = 1.80f;   // 0.0f a 3.0f (ganancia sobre SFX)
+    float clickVolume = 2.00f;   // 0.0f a 3.0f (ganancia sobre SFX)
     float pitchBase = 1.00f;     // 0.70f a 1.40f
-    float pitchVar = 0.04f;      // 0.00f a 0.20f
+    float pitchVar = 0.03f;      // 0.00f a 0.20f
     bool panelOpen = false;
     bool filterCurrentLevel = true;
 };
@@ -62,6 +63,9 @@ struct MacroState {
     bool prevShiftDown = false;
     bool prevIDown = false;
     bool isInjecting = false;
+
+    bool btn1Held = false;
+    bool btn2Held = false;
 
     int currentTick = 0;
     size_t replayIndex = 0;
@@ -85,7 +89,6 @@ struct MacroState {
     std::map<std::string, FMOD::Sound*> soundCache;
     FMOD::ChannelGroup* sfxGroup = nullptr;
     FMOD::Channel* lastChannel = nullptr;
-    int lastClickTick = -1000;
     std::mt19937 rng{std::random_device{}()};
 };
 
@@ -138,16 +141,16 @@ void loadConfig() {
     auto* mod = Mod::get();
     g_macro.cfg.holdMode = mod->getSavedValue<bool>("hold-mode", true);
     g_macro.cfg.clickSounds = mod->getSavedValue<bool>("click-sounds", true);
-    g_macro.cfg.clickVolume = std::clamp(static_cast<float>(mod->getSavedValue<double>("click-volume", 1.80)), 0.0f, 3.0f);
+    g_macro.cfg.clickVolume = std::clamp(static_cast<float>(mod->getSavedValue<double>("click-volume", 2.00)), 0.0f, 3.0f);
     g_macro.cfg.pitchBase = std::clamp(static_cast<float>(mod->getSavedValue<double>("pitch-base", 1.00)), 0.70f, 1.40f);
-    g_macro.cfg.pitchVar = std::clamp(static_cast<float>(mod->getSavedValue<double>("pitch-var", 0.04)), 0.00f, 0.20f);
+    g_macro.cfg.pitchVar = std::clamp(static_cast<float>(mod->getSavedValue<double>("pitch-var", 0.03)), 0.00f, 0.20f);
     g_macro.cfg.filterCurrentLevel = mod->getSavedValue<bool>("filter-level", true);
 }
 
 float getGameSfxVolume() {
     if (auto* engine = FMODAudioEngine::sharedEngine()) {
         float v = engine->getEffectsVolume();
-        if (v > 0.001f) return std::clamp(v, 0.10f, 1.0f);
+        if (v > 0.001f) return std::clamp(v, 0.15f, 1.0f);
     }
     return 1.0f;
 }
@@ -185,7 +188,6 @@ void scanCustomClickSounds() {
 
         auto fullPath = entry.path().string();
         FMOD::Sound* snd = nullptr;
-        bool ok = false;
 
         if (sys) {
             FMOD_RESULT res = sys->createSound(fullPath.c_str(), FMOD_CREATESAMPLE | FMOD_2D, nullptr, &snd);
@@ -193,9 +195,9 @@ void scanCustomClickSounds() {
                 res = sys->createSound(fullPath.c_str(), FMOD_DEFAULT, nullptr, &snd);
             }
             if (res == FMOD_OK && snd) {
+                snd->setMode(FMOD_2D | FMOD_LOOP_OFF);
                 g_macro.soundCache[fullPath] = snd;
                 loadedOk++;
-                ok = true;
             } else {
                 lastErr = static_cast<int>(res);
             }
@@ -207,7 +209,6 @@ void scanCustomClickSounds() {
         } else {
             g_macro.downPaths.push_back(fullPath);
         }
-        (void)ok;
     }
 
     if (g_macro.downPaths.empty() && !g_macro.upPaths.empty()) g_macro.downPaths = g_macro.upPaths;
@@ -218,13 +219,10 @@ void scanCustomClickSounds() {
     }
 }
 
-void playFluidClick(bool down) {
+void playClickSound(bool down) {
     if (!g_macro.cfg.clickSounds) return;
     auto& pool = down ? g_macro.downPaths : g_macro.upPaths;
     if (pool.empty()) return;
-
-    if (g_macro.currentTick - g_macro.lastClickTick < 3) return;
-    g_macro.lastClickTick = g_macro.currentTick;
 
     std::uniform_int_distribution<size_t> dist(0, pool.size() - 1);
     float minP = std::max(0.50f, g_macro.cfg.pitchBase - g_macro.cfg.pitchVar);
@@ -233,8 +231,8 @@ void playFluidClick(bool down) {
 
     std::string chosen = pool[dist(g_macro.rng)];
     float pitch = pitchDist(g_macro.rng);
-    float effVol = std::clamp(getGameSfxVolume() * g_macro.cfg.clickVolume, 0.05f, 3.0f);
-    if (!down) effVol *= 0.50f;
+    float effVol = std::clamp(getGameSfxVolume() * g_macro.cfg.clickVolume, 0.10f, 3.0f);
+    if (!down) effVol *= 0.65f;
 
     auto* engine = FMODAudioEngine::sharedEngine();
     FMOD::System* sys = engine ? engine->m_system : nullptr;
@@ -244,19 +242,19 @@ void playFluidClick(bool down) {
         if (g_macro.lastChannel) {
             bool playing = false;
             if (g_macro.lastChannel->isPlaying(&playing) == FMOD_OK && playing) {
-                g_macro.lastChannel->setVolume(0.12f);
+                g_macro.lastChannel->stop();
             }
         }
         FMOD::Channel* ch = nullptr;
         FMOD_RESULT res = sys->playSound(it->second, g_macro.sfxGroup, true, &ch);
         if (res == FMOD_OK && ch) {
+            ch->setMode(FMOD_2D | FMOD_LOOP_OFF);
             ch->setVolume(effVol);
             ch->setPitch(pitch);
             ch->setPaused(false);
             g_macro.lastChannel = ch;
             return;
         }
-        g_macro.statusMsg = fmt::format("playSound err {}", static_cast<int>(res));
     }
 
     if (engine) {
@@ -267,8 +265,14 @@ void playFluidClick(bool down) {
 void releaseInjectedButtons(GJBaseGameLayer* layer) {
     if (!layer) return;
     g_macro.isInjecting = true;
-    layer->handleButton(false, 1, true);
-    layer->handleButton(false, 2, true);
+    if (g_macro.btn1Held) {
+        layer->handleButton(false, 1, true);
+        g_macro.btn1Held = false;
+    }
+    if (g_macro.btn2Held) {
+        layer->handleButton(false, 2, true);
+        g_macro.btn2Held = false;
+    }
     g_macro.isInjecting = false;
 }
 
@@ -395,14 +399,23 @@ size_t countDownClicks(std::vector<MacroAction> const& acts) {
     return n;
 }
 
+void trimTrailingDeathNoise(std::vector<MacroAction>& acts) {
+    // Elimina eventos duplicados en el mismo tick y suelta final colgada
+    while (!acts.empty() && acts.back().down) {
+        acts.pop_back();
+    }
+}
+
 void commitRecordingClip() {
-    if (g_macro.actions.empty()) return;
+    std::vector<MacroAction> clean = g_macro.actions;
+    trimTrailingDeathNoise(clean);
+    if (clean.empty()) return;
     if (g_macro.activeClipId.empty()) g_macro.activeClipId = makeClipId();
 
-    std::stable_sort(g_macro.actions.begin(), g_macro.actions.end(), [](auto const& a, auto const& b) {
+    std::stable_sort(clean.begin(), clean.end(), [](auto const& a, auto const& b) {
         return a.tick < b.tick;
     });
-    saveClipActions(g_macro.activeClipId, g_macro.actions);
+    saveClipActions(g_macro.activeClipId, clean);
 
     MacroClipMeta meta;
     meta.id = g_macro.activeClipId;
@@ -410,7 +423,7 @@ void commitRecordingClip() {
     meta.levelName = g_macro.loadedLevelName;
     meta.startPercent = g_macro.startPercent;
     meta.maxPercent = std::max(g_macro.maxPercent, getCurrentLevelPercent());
-    meta.clickCount = countDownClicks(g_macro.actions);
+    meta.clickCount = countDownClicks(clean);
 
     bool updated = false;
     for (auto& c : g_macro.clips) {
@@ -664,15 +677,10 @@ public:
     void onPitchUp(CCObject*) { g_macro.cfg.pitchBase = std::clamp(g_macro.cfg.pitchBase + 0.05f, 0.70f, 1.40f); saveConfig(); rebuild(); }
     void onTestAudio(CCObject*) {
         scanCustomClickSounds();
-        g_macro.lastClickTick = -1000;
-        playFluidClick(true);
-        if (g_macro.downPaths.empty()) {
-            g_macro.statusMsg = "Carpeta clicks/ vacia";
-        } else if (g_macro.soundCache.empty()) {
-            g_macro.statusMsg = "Fallback playEffect (revisa .wav/.ogg)";
-        } else {
-            g_macro.statusMsg = fmt::format("Test OK ({} FMOD)", g_macro.soundCache.size());
-        }
+        playClickSound(true);
+        g_macro.statusMsg = g_macro.soundCache.empty()
+            ? "Carpeta clicks/ vacia o sin .wav/.ogg"
+            : fmt::format("Test OK ({} FMOD)", g_macro.soundCache.size());
         rebuild();
     }
     void onToggleFilter(CCObject*) { g_macro.cfg.filterCurrentLevel = !g_macro.cfg.filterCurrentLevel; g_macro.clipPage = 0; saveConfig(); rebuild(); }
@@ -747,6 +755,7 @@ class $modify(MacroGameHook, GJBaseGameLayer) {
                 return;
             }
             g_macro.actions.push_back({g_macro.currentTick, down, button});
+            playClickSound(down);
         }
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
     }
@@ -760,11 +769,18 @@ class $modify(MacroGameHook, GJBaseGameLayer) {
         bool canReplay = g_macro.replaying && (!g_macro.recActive || g_macro.recPaused) && !g_macro.actions.empty();
         if (canReplay && !g_macro.prevReplaying) {
             size_t idx = 0;
+            bool held1 = false, held2 = false;
             while (idx < g_macro.actions.size() && g_macro.actions[idx].tick <= g_macro.currentTick) {
+                auto const& a = g_macro.actions[idx];
+                if (a.button == 1) held1 = a.down;
+                if (a.button == 2) held2 = a.down;
                 idx++;
             }
             g_macro.replayIndex = idx;
-            releaseInjectedButtons(this);
+            g_macro.isInjecting = true;
+            if (held1 != g_macro.btn1Held) { this->handleButton(held1, 1, true); g_macro.btn1Held = held1; }
+            if (held2 != g_macro.btn2Held) { this->handleButton(held2, 2, true); g_macro.btn2Held = held2; }
+            g_macro.isInjecting = false;
         } else if (!canReplay && g_macro.prevReplaying) {
             releaseInjectedButtons(this);
         } else if (canReplay) {
@@ -773,8 +789,10 @@ class $modify(MacroGameHook, GJBaseGameLayer) {
                 auto const& act = g_macro.actions[g_macro.replayIndex++];
                 g_macro.isInjecting = true;
                 this->handleButton(act.down, act.button, true);
+                if (act.button == 1) g_macro.btn1Held = act.down;
+                if (act.button == 2) g_macro.btn2Held = act.down;
                 g_macro.isInjecting = false;
-                playFluidClick(act.down);
+                playClickSound(act.down);
             }
         }
         g_macro.prevReplaying = canReplay;
@@ -797,6 +815,7 @@ class $modify(MacroPlayHook, PlayLayer) {
 
         g_macro.activeClipId.clear();
         g_macro.actions.clear();
+        g_macro.checkpoints.clear();
         for (auto const& c : g_macro.clips) {
             if (c.levelID == g_macro.loadedLevelID) { loadClipById(c.id); break; }
         }
@@ -805,14 +824,15 @@ class $modify(MacroPlayHook, PlayLayer) {
         g_macro.replayIndex = 0;
         g_macro.replaying = false;
         g_macro.prevReplaying = false;
-        g_macro.lastClickTick = -1000;
+        g_macro.btn1Held = false;
+        g_macro.btn2Held = false;
         return true;
     }
 
     void storeCheckpoint(CheckpointObject* cp) {
         PlayLayer::storeCheckpoint(cp);
         if (g_macro.recActive && !g_macro.recPaused && m_isPracticeMode) {
-            g_macro.checkpoints.push_back({g_macro.currentTick, g_macro.actions.size()});
+            g_macro.checkpoints.push_back({g_macro.currentTick, g_macro.actions.size(), g_macro.maxPercent});
         }
     }
 
@@ -829,13 +849,18 @@ class $modify(MacroPlayHook, PlayLayer) {
         if (g_macro.recActive && !g_macro.recPaused && m_isPracticeMode && !g_macro.checkpoints.empty()) {
             auto const& lastCp = g_macro.checkpoints.back();
             g_macro.currentTick = lastCp.tick;
-            if (lastCp.actionCount <= g_macro.actions.size()) g_macro.actions.resize(lastCp.actionCount);
+            if (lastCp.actionCount <= g_macro.actions.size()) {
+                g_macro.actions.resize(lastCp.actionCount);
+            }
+            g_macro.maxPercent = lastCp.maxPercent;
         } else {
-            if (g_macro.recActive && !g_macro.recPaused) commitRecordingClip();
+            // En intento normal, si murio tras avanzar, no guardamos el tramo fallido si estaba vacio o con ruido
+            if (g_macro.recActive && !g_macro.recPaused && g_macro.actions.size() >= 2) {
+                commitRecordingClip();
+            }
             g_macro.currentTick = 0;
             g_macro.replayIndex = 0;
             g_macro.prevReplaying = false;
-            g_macro.lastClickTick = -1000;
             if (g_macro.recActive) {
                 g_macro.activeClipId = makeClipId();
                 g_macro.actions.clear();
