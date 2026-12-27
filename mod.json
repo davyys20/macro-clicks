@@ -5,8 +5,12 @@
     },
     "id": "davyys20.macrostudio",
     "name": "Macro Studio",
-    "version": "v1.0.0",
+    "version": "v1.1.0",
     "developer": "davyys20",
-    "description": "Grabador y reproductor de macros con sonidos de clics personalizados, control de volumen y pitch.",
-    "tags": ["utility", "gameplay"]
+    "description": "Grabador y reproductor de macros con sonidos fluidos por FMOD y soporte multivehiculo.",
+    "resources": {
+        "files": [
+            "clicks/*"
+        ]
+    }
 }
