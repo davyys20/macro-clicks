@@ -6,6 +6,8 @@
 #include <Geode/utils/file.hpp>
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <string>
 #include <vector>
@@ -46,6 +48,20 @@ struct MacroState {
 
 MacroState g_macro;
 
+std::filesystem::path toStdPath(auto const& p) {
+    return std::filesystem::path(p.string());
+}
+
+std::filesystem::path getMacroPath(int levelID) {
+    auto base = toStdPath(Mod::get()->getSaveDir());
+    return base / fmt::format("macro_{}.json", levelID);
+}
+
+std::filesystem::path getClicksDir() {
+    auto base = toStdPath(Mod::get()->getSaveDir());
+    return base / "clicks";
+}
+
 void saveConfig() {
     auto* mod = Mod::get();
     mod->setSavedValue("hold-mode", g_macro.cfg.holdMode);
@@ -62,14 +78,6 @@ void loadConfig() {
     g_macro.cfg.clickVolume = std::clamp(static_cast<float>(mod->getSavedValue<double>("click-volume", 0.65)), 0.0f, 1.5f);
     g_macro.cfg.pitchBase = std::clamp(static_cast<float>(mod->getSavedValue<double>("pitch-base", 1.00)), 0.70f, 1.40f);
     g_macro.cfg.pitchVar = std::clamp(static_cast<float>(mod->getSavedValue<double>("pitch-var", 0.05)), 0.00f, 0.20f);
-}
-
-std::filesystem::path getMacroPath(int levelID) {
-    return Mod::get()->getSaveDir() / fmt::format("macro_{}.json", levelID);
-}
-
-std::filesystem::path getClicksDir() {
-    return Mod::get()->getSaveDir() / "clicks";
 }
 
 void scanCustomClickSounds() {
@@ -117,7 +125,10 @@ void saveMacroToDisk(int levelID) {
         obj["b"] = a.button;
         arr.push(obj);
     }
-    (void)file::writeString(getMacroPath(levelID), arr.dump());
+    std::ofstream out(getMacroPath(levelID), std::ios::binary | std::ios::trunc);
+    if (out.is_open()) {
+        out << arr.dump();
+    }
 }
 
 void loadMacroFromDisk(int levelID) {
@@ -128,9 +139,11 @@ void loadMacroFromDisk(int levelID) {
     auto path = getMacroPath(levelID);
     if (!std::filesystem::exists(path)) return;
 
-    auto raw = file::readString(path);
-    if (!raw) return;
-    auto parsed = matjson::parse(raw.unwrap());
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return;
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    auto parsed = matjson::parse(content);
     if (!parsed || !parsed.unwrap().isArray()) return;
 
     for (auto const& item : parsed.unwrap()) {
@@ -248,7 +261,6 @@ public:
         sndBtn->setPosition({w - 82.f, h - 70.f});
         menu->addChild(sndBtn);
 
-        // VOLUMEN
         float yVol = h - 102.f;
         auto* volLbl = CCLabelBMFont::create(
             fmt::format("VOLUMEN: {:.0f}%", g_macro.cfg.clickVolume * 100.f).c_str(),
@@ -267,7 +279,6 @@ public:
         volUp->setPosition({w - 40.f, yVol});
         menu->addChild(volUp);
 
-        // PITCH BASE
         float yPitch = h - 128.f;
         auto* pitchLbl = CCLabelBMFont::create(
             fmt::format("PITCH BASE: {:.2f}x", g_macro.cfg.pitchBase).c_str(),
@@ -286,7 +297,6 @@ public:
         pUp->setPosition({w - 40.f, yPitch});
         menu->addChild(pUp);
 
-        // VARIACION DE PITCH (+/-)
         float yVar = h - 154.f;
         auto* varLbl = CCLabelBMFont::create(
             fmt::format("VARIACION: +/-{:.2f}", g_macro.cfg.pitchVar).c_str(),
@@ -305,7 +315,6 @@ public:
         vUp->setPosition({w - 40.f, yVar});
         menu->addChild(vUp);
 
-        // PRUEBA Y CARPETA
         auto* testBtn = makeBtn("PROBAR CLICK", {128.f, 20.f}, {32, 22, 54}, accent, menu_selector(MacroPanel::onTestClick));
         testBtn->setPosition({82.f, h - 186.f});
         menu->addChild(testBtn);
@@ -403,7 +412,7 @@ public:
         auto dir = getClicksDir();
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
-        utils::file::openFolder(dir);
+        geode::utils::file::openFolder(dir);
     }
 };
 
