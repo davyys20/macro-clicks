@@ -1,7 +1,6 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
-#include <Geode/modify/CCKeyboardDispatcher.hpp>
 #include <Geode/modify/CCDirector.hpp>
 #include <Geode/utils/file.hpp>
 #include <algorithm>
@@ -11,6 +10,10 @@
 #include <random>
 #include <string>
 #include <vector>
+
+#ifdef GEODE_IS_WINDOWS
+#include <Windows.h>
+#endif
 
 using namespace geode::prelude;
 
@@ -36,6 +39,8 @@ struct MacroState {
     bool recording = false;
     bool replaying = false;
     bool shiftHeld = false;
+    bool prevShiftDown = false;
+    bool prevIDown = false;
     bool isInjecting = false;
     int currentTick = 0;
     size_t replayIndex = 0;
@@ -412,7 +417,8 @@ public:
         auto dir = getClicksDir();
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
-        geode::utils::file::openFolder(dir);
+        auto strPath = dir.string();
+        geode::utils::file::openFolder(strPath);
     }
 };
 
@@ -427,32 +433,30 @@ MacroPanel* getPanel() {
     return panel;
 }
 
-} // namespace
-
-class $modify(MacroKeyboardHook, CCKeyboardDispatcher) {
-    bool dispatchKeyboardMSG(enumKeyCodes key, bool down, bool repeat, double timestamp) {
-        if (!repeat) {
-            if (down && key == KEY_I) {
-                g_macro.cfg.panelOpen = !g_macro.cfg.panelOpen;
-                if (auto* p = getPanel()) {
-                    p->setVisible(g_macro.cfg.panelOpen);
-                    if (g_macro.cfg.panelOpen) p->rebuild();
-                }
-                return true;
-            }
-            if (key == KEY_LeftShift) {
-                g_macro.shiftHeld = down;
-                if (g_macro.cfg.holdMode) {
-                    if (!g_macro.recording) g_macro.replaying = down;
-                } else if (down && !g_macro.recording) {
-                    g_macro.replaying = !g_macro.replaying;
-                }
-                return true;
-            }
+void pollHotkeys() {
+#ifdef GEODE_IS_WINDOWS
+    bool iDown = (GetAsyncKeyState('I') & 0x8000) != 0;
+    if (iDown && !g_macro.prevIDown) {
+        g_macro.cfg.panelOpen = !g_macro.cfg.panelOpen;
+        if (auto* p = getPanel()) {
+            p->setVisible(g_macro.cfg.panelOpen);
+            if (g_macro.cfg.panelOpen) p->rebuild();
         }
-        return CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat, timestamp);
     }
-};
+    g_macro.prevIDown = iDown;
+
+    bool shiftDown = (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0;
+    g_macro.shiftHeld = shiftDown;
+    if (g_macro.cfg.holdMode) {
+        if (!g_macro.recording) g_macro.replaying = shiftDown;
+    } else if (shiftDown && !g_macro.prevShiftDown && !g_macro.recording) {
+        g_macro.replaying = !g_macro.replaying;
+    }
+    g_macro.prevShiftDown = shiftDown;
+#endif
+}
+
+} // namespace
 
 class $modify(MacroGameHook, GJBaseGameLayer) {
     void handleButton(bool down, int button, bool isPlayer1) {
@@ -463,6 +467,7 @@ class $modify(MacroGameHook, GJBaseGameLayer) {
     }
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+        pollHotkeys();
         if (g_macro.replaying && !g_macro.recording && !g_macro.actions.empty()) {
             while (g_macro.replayIndex < g_macro.actions.size() &&
                    g_macro.actions[g_macro.replayIndex].tick <= g_macro.currentTick) {
@@ -479,8 +484,8 @@ class $modify(MacroGameHook, GJBaseGameLayer) {
 };
 
 class $modify(MacroPlayHook, PlayLayer) {
-    bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
-        if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
+    bool init(GJGameLevel* level, bool dontCreateObjects) {
+        if (!PlayLayer::init(level, dontCreateObjects)) return false;
         scanCustomClickSounds();
         if (level) loadMacroFromDisk(level->m_levelID);
         g_macro.currentTick = 0;
@@ -492,6 +497,22 @@ class $modify(MacroPlayHook, PlayLayer) {
         g_macro.currentTick = 0;
         g_macro.replayIndex = 0;
         PlayLayer::resetLevel();
+    }
+};
+
+class $modify(MacroDirectorHook, CCDirector) {
+    void willSwitchToScene(CCScene* scene) {
+        CCDirector::willSwitchToScene(scene);
+        if (!scene) return;
+        Loader::get()->queueInMainThread([scene = Ref(scene)]() {
+            if (CCDirector::get()->getRunningScene() != scene) return;
+            if (!scene->getChildByID("macro-panel"_spr)) {
+                auto* panel = MacroPanel::create();
+                panel->setID("macro-panel"_spr);
+                panel->setVisible(g_macro.cfg.panelOpen);
+                scene->addChild(panel, 9000);
+            }
+        });
     }
 };
 
