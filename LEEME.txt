@@ -1,0 +1,20 @@
+MACRO STUDIO (Geode 6.1.0 / GD 2.2091)
+=====================================
+
+1. CONTROLES:
+   - Tecla [I]: Abre / cierra el panel Macro Studio.
+   - Tecla [Left Shift]: Reproduce la macro (en modo HOLD o TOGGLE).
+
+2. AJUSTES DE SONIDO:
+   - VOLUMEN: 0% a 150% (-10% / +10%).
+   - PITCH BASE: 0.70x a 1.40x (-0.05 / +0.05).
+   - VARIACION: +/-0.00 a +/-0.20 (-0.01 / +0.01).
+   - PROBAR CLICK: Dispara un click al azar para probar tu volumen y pitch.
+   - CARPETA CLICKS: Abre directamente la carpeta donde van tus archivos .ogg o .wav.
+
+3. COMO AGREGAR TUS CLICKS:
+   - Abre la carpeta con el boton "CARPETA CLICKS" del panel.
+   - Coloca tus audios recortados de teclas.m4a como:
+       down_1.ogg, down_2.ogg, down_3.ogg (presionar)
+       up_1.ogg, up_2.ogg (soltar)
+   - Tambien acepta .wav.

@@ -1,0 +1,12 @@
+{
+    "geode": "6.1.0",
+    "gd": {
+        "win": "2.2091"
+    },
+    "id": "davyys20.macrostudio",
+    "name": "Macro Studio",
+    "version": "v1.0.0",
+    "developer": "davyys20",
+    "description": "Grabador y reproductor de macros con sonidos de clics personalizados, control de volumen y pitch.",
+    "tags": ["utility", "gameplay"]
+}
