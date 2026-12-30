@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -33,7 +34,9 @@ struct MacroAction {
 struct CheckpointSnapshot {
     uint64_t tick = 0;
     size_t actionCount = 0;
+    float startPercent = 0.0f;
     float maxPercent = 0.0f;
+    float playerX = 0.0f;
 };
 
 struct MacroClipMeta {
@@ -72,6 +75,7 @@ struct MacroState {
 
     uint64_t currentTick = 0;
     size_t replayIndex = 0;
+    float lastResetX = 0.0f;
 
     int loadedLevelID = 0;
     std::string loadedLevelName = "Sin nivel";
@@ -91,7 +95,6 @@ struct MacroState {
     std::vector<std::string> upPaths;
     std::map<std::string, FMOD::Sound*> soundCache;
     FMOD::ChannelGroup* sfxGroup = nullptr;
-    FMOD::Channel* lastChannel = nullptr;
     std::mt19937 rng{std::random_device{}()};
 };
 
@@ -188,7 +191,6 @@ void clearSoundCache() {
         if (snd) snd->release();
     }
     g_macro.soundCache.clear();
-    g_macro.lastChannel = nullptr;
 }
 
 void scanCustomClickSounds() {
@@ -255,20 +257,14 @@ void playClickSound(bool down) {
     FMOD::System* sys = engine ? engine->m_system : nullptr;
     auto it = g_macro.soundCache.find(chosen);
 
+    // Disparo directo sin tocar canales previos para evitar retraso o cortes en rafagas
     if (sys && it != g_macro.soundCache.end() && it->second) {
-        if (g_macro.lastChannel) {
-            bool playing = false;
-            if (g_macro.lastChannel->isPlaying(&playing) == FMOD_OK && playing) {
-                g_macro.lastChannel->setVolume(effVol * 0.25f);
-            }
-        }
         FMOD::Channel* ch = nullptr;
         if (sys->playSound(it->second, g_macro.sfxGroup, true, &ch) == FMOD_OK && ch) {
             ch->setMode(FMOD_2D | FMOD_LOOP_OFF);
             ch->setVolume(effVol);
             ch->setPitch(pitch);
             ch->setPaused(false);
-            g_macro.lastChannel = ch;
             return;
         }
     }
@@ -425,7 +421,6 @@ void commitRecordingClip() {
         return a.tick < b.tick;
     });
 
-    // Cerrar cualquier tecla que haya quedado presionada al terminar
     uint64_t endTick = clean.back().tick + 1;
     if (g_macro.recBtn1Held) clean.push_back({endTick, false, 1});
     if (g_macro.recBtn2Held) clean.push_back({endTick, false, 2});
@@ -446,7 +441,7 @@ void commitRecordingClip() {
     }
     if (!updated) g_macro.clips.insert(g_macro.clips.begin(), meta);
     saveClipsIndex();
-    g_macro.statusMsg = fmt::format("Guardado: {} ({} clk)", meta.levelName, meta.clickCount);
+    g_macro.statusMsg = fmt::format("Guardado: {:.0f}%->{:.0f}% ({} clk)", meta.startPercent, meta.maxPercent, meta.clickCount);
 }
 
 class MacroPanel : public CCLayer {
@@ -676,7 +671,7 @@ public:
             g_macro.activeClipId = makeClipId(); g_macro.actions.clear(); g_macro.checkpoints.clear();
             g_macro.recBtn1Held = false; g_macro.recBtn2Held = false;
             g_macro.currentTick = 0; g_macro.startPercent = pct; g_macro.maxPercent = pct;
-            g_macro.statusMsg = "Grabando teclas...";
+            g_macro.statusMsg = fmt::format("Grabando desde {:.0f}%...", pct);
         } else {
             g_macro.recPaused = !g_macro.recPaused;
             if (g_macro.recPaused) { commitRecordingClip(); g_macro.statusMsg = "Pausa (clip guardado)"; }
@@ -739,7 +734,6 @@ class MacroHotkeyWatcher : public CCObject {
 public:
     void onTick(float) {
 #ifdef GEODE_IS_WINDOWS
-        // Solo Control Derecho (VK_RCONTROL) abre/cierra el panel; nunca pausa ni tecla Windows
         bool panelKeyDown = (GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0;
         if (panelKeyDown && !g_macro.prevPanelKeyDown) {
             g_macro.cfg.panelOpen = !g_macro.cfg.panelOpen;
@@ -787,19 +781,12 @@ class $modify(MacroGameHook, GJBaseGameLayer) {
 
         bool canReplay = g_macro.replaying && (!g_macro.recActive || g_macro.recPaused) && !g_macro.actions.empty();
         if (canReplay && !g_macro.prevReplaying) {
-            size_t idx = 0;
-            bool h1 = false, h2 = false;
-            while (idx < g_macro.actions.size() && g_macro.actions[idx].tick <= g_macro.currentTick) {
-                auto const& a = g_macro.actions[idx];
-                if (a.button == 1) h1 = a.down;
-                if (a.button == 2) h2 = a.down;
-                idx++;
-            }
-            g_macro.replayIndex = idx;
-            g_macro.isInjecting = true;
-            if (h1 != g_macro.repBtn1Held) { this->handleButton(h1, 1, true); g_macro.repBtn1Held = h1; }
-            if (h2 != g_macro.repBtn2Held) { this->handleButton(h2, 2, true); g_macro.repBtn2Held = h2; }
-            g_macro.isInjecting = false;
+            auto it = std::lower_bound(
+                g_macro.actions.begin(), g_macro.actions.end(), g_macro.currentTick,
+                [](MacroAction const& a, uint64_t t) { return a.tick < t; }
+            );
+            g_macro.replayIndex = static_cast<size_t>(std::distance(g_macro.actions.begin(), it));
+            releaseInjectedButtons(this);
         } else if (!canReplay && g_macro.prevReplaying) {
             releaseInjectedButtons(this);
         } else if (canReplay) {
@@ -849,13 +836,16 @@ class $modify(MacroPlayHook, PlayLayer) {
         g_macro.recBtn2Held = false;
         g_macro.repBtn1Held = false;
         g_macro.repBtn2Held = false;
+        g_macro.lastResetX = m_player1 ? m_player1->getPositionX() : 0.f;
         return true;
     }
 
     void storeCheckpoint(CheckpointObject* cp) {
         PlayLayer::storeCheckpoint(cp);
         if (g_macro.recActive && !g_macro.recPaused && m_isPracticeMode) {
-            g_macro.checkpoints.push_back({g_macro.currentTick, g_macro.actions.size(), g_macro.maxPercent});
+            float curX = m_player1 ? m_player1->getPositionX() : 0.f;
+            float curPct = getCurrentLevelPercent();
+            g_macro.checkpoints.push_back({g_macro.currentTick, g_macro.actions.size(), curPct, g_macro.maxPercent, curX});
         }
     }
 
@@ -872,7 +862,12 @@ class $modify(MacroPlayHook, PlayLayer) {
         g_macro.recBtn1Held = false;
         g_macro.recBtn2Held = false;
 
-        if (g_macro.recActive && !g_macro.recPaused && m_isPracticeMode && !g_macro.checkpoints.empty()) {
+        float curX = m_player1 ? m_player1->getPositionX() : 0.f;
+        float curPct = getCurrentLevelPercent();
+        bool jumpedStartPos = std::fabs(curX - g_macro.lastResetX) > 250.f;
+        g_macro.lastResetX = curX;
+
+        if (g_macro.recActive && !g_macro.recPaused && m_isPracticeMode && !jumpedStartPos && !g_macro.checkpoints.empty()) {
             auto const& lastCp = g_macro.checkpoints.back();
             g_macro.currentTick = lastCp.tick;
             if (lastCp.actionCount <= g_macro.actions.size()) {
@@ -880,7 +875,7 @@ class $modify(MacroPlayHook, PlayLayer) {
             }
             g_macro.maxPercent = lastCp.maxPercent;
         } else {
-            if (g_macro.recActive && !g_macro.recPaused && g_macro.actions.size() >= 2) {
+            if (g_macro.recActive && !g_macro.recPaused && !g_macro.actions.empty()) {
                 commitRecordingClip();
             }
             g_macro.currentTick = 0;
@@ -890,9 +885,8 @@ class $modify(MacroPlayHook, PlayLayer) {
                 g_macro.activeClipId = makeClipId();
                 g_macro.actions.clear();
                 g_macro.checkpoints.clear();
-                float pct = getCurrentLevelPercent();
-                g_macro.startPercent = pct;
-                g_macro.maxPercent = pct;
+                g_macro.startPercent = curPct;
+                g_macro.maxPercent = curPct;
             }
         }
         PlayLayer::resetLevel();
@@ -902,7 +896,6 @@ class $modify(MacroPlayHook, PlayLayer) {
 class $modify(MacroDirectorHook, CCDirector) {
     void willSwitchToScene(CCScene* scene) {
         CCDirector::willSwitchToScene(scene);
-        // No crear ni mostrar el panel automáticamente al pausar o cambiar de escena
     }
 };
 
